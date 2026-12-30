@@ -3,10 +3,13 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: fire-tv-tcl55f35.sh [status|apply|restore] TV_HOST[:PORT]
+Usage: fire-tv-tcl55f35.sh [status|apply|restore|guard] TV_HOST[:PORT]
 
   status   Show the TV's current settings. This is the default.
   apply    Disable the 12 listed apps and turn off the three animation scales.
+  guard    Re-disable only reactivated apps on a previously identified TV.
+           Also check native AirPlay and recover only at the idle Home screen.
+           Requires FIRE_TV_SERIAL_SHA256. Stop the guard before restore.
   restore  Return the listed apps to their default enabled state and restore
            the animation settings recorded before the change.
 
@@ -19,7 +22,7 @@ EOF
 action=${1:-status}
 case "$action" in
     -h|--help) usage; exit 0 ;;
-    status|apply|restore) ;;
+    status|apply|restore|guard) ;;
     *) usage >&2; exit 2 ;;
 esac
 if [ "$#" -gt 2 ]; then
@@ -42,6 +45,14 @@ case "$target" in
 esac
 
 adb_bin=${ADB:-adb}
+pin=none
+if [ "$action" = guard ]; then
+    pin=${FIRE_TV_SERIAL_SHA256:-}
+    if ! [[ "$pin" =~ ^[0-9a-f]{64}$ ]]; then
+        printf 'Guard requires the SHA-256 of the TV serial including its trailing newline.\n' >&2
+        exit 2
+    fi
+fi
 if ! command -v "$adb_bin" >/dev/null 2>&1; then
     printf 'Cannot find adb. Set ADB to its executable path.\n' >&2
     exit 2
@@ -59,7 +70,7 @@ if [ "$state" != device ]; then
     fi
 fi
 
-"$adb_bin" -s "$target" shell -T sh -s "$action" <<'TV_SCRIPT'
+"$adb_bin" -s "$target" shell -T sh -s "$action" "$pin" <<'TV_SCRIPT'
 set -eu
 action=$1
 model=$(getprop ro.product.model)
@@ -81,12 +92,33 @@ com.tamu.tv
 com.tcl.tv.plus
 group.ctv.TEXASAMUNIVERSITY'
 animation_keys='window_animation_scale transition_animation_scale animator_duration_scale'
-
-installed=$(pm list packages --user 0)
-disabled=$(pm list packages -d --user 0)
 has_package() {
     printf '%s\n' "$1" | grep -Fqx "package:$2"
 }
+
+if [ "$action" = guard ]; then
+    serial=$(getprop ro.serialno)
+    case "$serial" in ''|unknown|unavailable) exit 1 ;; esac
+    fingerprint=$(printf '%s\n' "$serial" | sha256sum | cut -d' ' -f1)
+    if [ "$fingerprint" != "$2" ]; then
+        printf 'TV identity mismatch. Check the TV address.\n' >&2
+        exit 1
+    fi
+    active=$(pm list packages -e --user 0)
+    for core in com.apple.airplay.amazon.airplay com.mediatek.tis; do
+        has_package "$active" "$core" || exit 1
+    done
+    for package in $packages; do
+        if has_package "$active" "$package"; then
+            pm disable-user --user 0 "$package"
+            pm list packages -d --user 0 | grep -Fqx "package:$package" || exit 1
+        fi
+    done
+    exit 0
+fi
+
+installed=$(pm list packages --user 0)
+disabled=$(pm list packages -d --user 0)
 
 case "$action" in
     apply)
@@ -154,3 +186,14 @@ if [ "$failed" -ne 0 ]; then
     exit 1
 fi
 TV_SCRIPT
+
+# Host-side AirPlay check is separate from the pinned package guard above.
+if [ "$action" = guard ]; then
+    script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+    python_bin=${FIRE_TV_PYTHON:-/opt/homebrew/bin/python3}
+    if [ ! -x "$python_bin" ]; then
+        python_bin=$(command -v python3)
+    fi
+    "$python_bin" "$script_dir/airplay-health.py" guard \
+        --adb "$adb_bin" --address "$target" --serial-sha "$pin"
+fi
